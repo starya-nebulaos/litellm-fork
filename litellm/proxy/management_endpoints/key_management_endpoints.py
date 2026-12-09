@@ -5247,7 +5247,11 @@ async def _rotate_master_key(
         models = None
     # 2. process model table
     if models:
-        decrypted_models: Final = proxy_config.decrypt_model_list_from_db(new_models=models)
+        # Re-encrypt only: keep secret references as unresolved literals and fail loudly
+        # rather than leave a row encrypted with the old key.
+        decrypted_models: Final = proxy_config.decrypt_model_list_from_db(
+            new_models=models, preserve_secret_refs=True, skip_invalid=False
+        )
         verbose_proxy_logger.debug("ABLE TO DECRYPT MODELS - len(decrypted_models): %s", len(decrypted_models))
         reencrypted_models: Final = tuple(
             [
