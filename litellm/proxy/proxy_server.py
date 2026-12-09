@@ -461,6 +461,10 @@ from litellm.proxy.common_utils.scheduled_job_stagger import (
     parse_stagger_settings,
     stagger_trigger,
 )
+from litellm.proxy.common_utils.secret_reference_guard import (
+    db_secret_refs_allowed,
+    find_secret_reference_paths,
+)
 from litellm.proxy.common_utils.swagger_utils import ERROR_RESPONSES
 from litellm.proxy.common_utils.timezone_utils import (
     get_budget_reset_settings,
@@ -7115,13 +7119,74 @@ class ProxyConfig:
         return frozenset(combined_id_list) | kept_config_ids
 
     def _resolve_db_litellm_param(self, key: str, value: object) -> object:
+        """Decrypt one DB-stored litellm param.
+
+        Secret references (``os.environ/``, ``oidc/``) are NOT resolved here: a
+        DB row is API/tenant-controlled, and resolving them would hand process
+        secrets (master key, DATABASE_URL, ...) to whatever ``api_base`` the row
+        names. The caller (``_sanitize_db_litellm_params``) drops them unless the
+        operator opted in via ``LITELLM_ALLOW_DB_SECRET_REFS``.
+        """
         if not isinstance(value, str):
             return value
 
         decrypted_value: Final = decrypt_value_helper(value=value, key=key, return_original_value=True)
-        if isinstance(decrypted_value, str) and decrypted_value.startswith("os.environ/"):
+        if db_secret_refs_allowed() and isinstance(decrypted_value, str) and decrypted_value.startswith("os.environ/"):
             return get_secret(decrypted_value)
         return decrypted_value
+
+    def _sanitize_db_litellm_params(
+        self,
+        litellm_params: dict,
+        model_id: object,
+        model_name: object,
+        preserve_secret_refs: bool = False,
+    ) -> dict:
+        """Decrypt DB litellm params and drop any field that still holds a secret reference.
+
+        Logs field names only, never values. With ``preserve_secret_refs`` the
+        reference is kept as an unresolved literal (used by key rotation, which
+        only re-encrypts rows and must not lose data).
+        """
+        drop_refs: Final = not preserve_secret_refs and not db_secret_refs_allowed()
+        sanitized: Final[dict] = {}
+        for k, v in litellm_params.items():
+            if not preserve_secret_refs:
+                decrypted = self._resolve_db_litellm_param(key=k, value=v)
+            elif isinstance(v, str):
+                decrypted = decrypt_value_helper(value=v, key=k, return_original_value=True)
+            else:
+                decrypted = v
+            if drop_refs:
+                ref_paths = find_secret_reference_paths(decrypted, str(k))
+                if ref_paths:
+                    verbose_proxy_logger.warning(
+                        "SECURITY: ignoring secret reference in DB model litellm_params "
+                        "(model_id=%s, model_name=%s, fields=%s). Secret references from the DB are not "
+                        "resolved; set %s=true only if every DB writer is trusted.",
+                        model_id,
+                        model_name,
+                        ref_paths,
+                        "LITELLM_ALLOW_DB_SECRET_REFS",
+                    )
+                    continue
+            sanitized[k] = decrypted
+        return sanitized
+
+    @staticmethod
+    def _log_invalid_db_model(m: object, error: Exception) -> None:
+        fields: Final = (
+            sorted({".".join(str(p) for p in err.get("loc", ())) for err in error.errors()})
+            if isinstance(error, ValidationError)
+            else []
+        )
+        verbose_proxy_logger.error(
+            "Skipping invalid DB model (model_id=%s, model_name=%s, invalid_fields=%s, error_type=%s)",
+            getattr(m, "model_id", None),
+            getattr(m, "model_name", None),
+            fields,
+            type(error).__name__,
+        )
 
     def _add_deployment(self, db_models: list) -> int:
         """
@@ -7140,56 +7205,89 @@ class ProxyConfig:
         ## ADD MODEL LOGIC
         for m in db_models:
             _litellm_params = m.litellm_params
-            if isinstance(_litellm_params, dict):
-                # decrypt values
-                for k, v in _litellm_params.items():
-                    _litellm_params[k] = self._resolve_db_litellm_param(key=k, value=v)
-                _litellm_params = LiteLLM_Params.model_validate(_litellm_params)
-
-            else:
+            if not isinstance(_litellm_params, dict):
                 verbose_proxy_logger.error(
-                    "Invalid model added to proxy db. Invalid litellm params. litellm_params=%s", _litellm_params
+                    "Invalid model added to proxy db. Invalid litellm params (model_id=%s, model_name=%s)",
+                    getattr(m, "model_id", None),
+                    getattr(m, "model_name", None),
                 )
                 continue  # skip to next model
-            _model_info = self.get_model_info_with_id(model=m, db_model=True)  ## 👈 FLAG = True for db_models
-
-            added = llm_router.upsert_deployment(
-                deployment=Deployment(
-                    model_name=m.model_name,
-                    litellm_params=_litellm_params,
-                    model_info=_model_info,
+            # One bad row must never stop the remaining models from loading.
+            try:
+                validated_params = LiteLLM_Params.model_validate(
+                    self._sanitize_db_litellm_params(
+                        _litellm_params,
+                        model_id=getattr(m, "model_id", None),
+                        model_name=getattr(m, "model_name", None),
+                    )
                 )
-            )
+                _model_info = self.get_model_info_with_id(model=m, db_model=True)  ## 👈 FLAG = True for db_models
+
+                added = llm_router.upsert_deployment(
+                    deployment=Deployment(
+                        model_name=m.model_name,
+                        litellm_params=validated_params,
+                        model_info=_model_info,
+                    )
+                )
+            except Exception as e:  # noqa: BLE001  # per-row isolation: log (no values) and skip the row
+                self._log_invalid_db_model(m, e)
+                continue
 
             if added is not None:
                 added_models += 1
         return added_models
 
-    def decrypt_model_list_from_db(self, new_models: list) -> list:
+    def decrypt_model_list_from_db(
+        self,
+        new_models: list,
+        *,
+        preserve_secret_refs: bool = False,
+        skip_invalid: bool = True,
+    ) -> list:
+        """Decrypt DB model rows into router deployments.
+
+        - Secret references are dropped (not resolved) unless
+          ``LITELLM_ALLOW_DB_SECRET_REFS`` is on; ``preserve_secret_refs`` keeps
+          them as unresolved literals (key rotation re-encrypt only).
+        - An invalid row is logged (id/name/field names, never values) and
+          skipped, so one bad row can't abort startup. ``skip_invalid=False``
+          re-raises instead (key rotation must not silently leave a row behind).
+        """
         _model_list: Final[list] = []
         for m in new_models:
             _litellm_params = m.litellm_params
             if isinstance(_litellm_params, BaseModel):
                 _litellm_params = _litellm_params.model_dump()
-            if isinstance(_litellm_params, dict):
-                # decrypt values
-                for k, v in _litellm_params.items():
-                    _litellm_params[k] = self._resolve_db_litellm_param(key=k, value=v)
-                _litellm_params = LiteLLM_Params.model_validate(_litellm_params)
-            else:
+            if not isinstance(_litellm_params, dict):
                 verbose_proxy_logger.error(
-                    "Invalid model added to proxy db. Invalid litellm params. litellm_params=%s", _litellm_params
+                    "Invalid model added to proxy db. Invalid litellm params (model_id=%s, model_name=%s)",
+                    getattr(m, "model_id", None),
+                    getattr(m, "model_name", None),
                 )
                 continue  # skip to next model
-
-            _model_info = self.get_model_info_with_id(model=m)
-            _model_list.append(
-                Deployment(
-                    model_name=m.model_name,
-                    litellm_params=_litellm_params,
-                    model_info=_model_info,
-                ).to_json(exclude_none=True)
-            )
+            try:
+                validated_params = LiteLLM_Params.model_validate(
+                    self._sanitize_db_litellm_params(
+                        _litellm_params,
+                        model_id=getattr(m, "model_id", None),
+                        model_name=getattr(m, "model_name", None),
+                        preserve_secret_refs=preserve_secret_refs,
+                    )
+                )
+                _model_info = self.get_model_info_with_id(model=m)
+                _model_list.append(
+                    Deployment(
+                        model_name=m.model_name,
+                        litellm_params=validated_params,
+                        model_info=_model_info,
+                    ).to_json(exclude_none=True)
+                )
+            except Exception as e:  # noqa: BLE001  # per-row isolation: log (no values) and skip the row
+                self._log_invalid_db_model(m, e)
+                if not skip_invalid:
+                    raise
+                continue
 
         return _model_list
 

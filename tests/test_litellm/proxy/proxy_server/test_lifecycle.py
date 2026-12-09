@@ -24,6 +24,7 @@ import logging
 import os
 import subprocess
 from collections.abc import Awaitable, Callable
+from types import SimpleNamespace
 from typing import List, Optional, Union
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1059,6 +1060,40 @@ async def test_tuning_baseline_waits_for_a_complete_db_model_census(monkeypatch)
 
     assert result is None
     prisma_client.db.litellm_config.find_unique.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_tuning_baseline_survives_an_invalid_db_model_row(monkeypatch):
+    """Incident: one DB row whose ``api_key: os.environ/STORE_MODEL_IN_DB`` resolved to
+    a bool made LiteLLM_Params raise inside this startup gate and every pod exited.
+    The bad row must be skipped and the valid rows still reach the baseline."""
+    monkeypatch.setenv("LITELLM_ALLOW_DB_SECRET_REFS", "true")  # worst case: ref resolves to bool
+    monkeypatch.setenv("STORE_MODEL_IN_DB", "True")
+    monkeypatch.setattr(ps, "decrypt_value_helper", lambda value, key, return_original_value: value)
+
+    def row(model_id: str, api_key: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            model_id=model_id,
+            model_name=model_id,
+            model_info={"id": model_id},
+            litellm_params={"model": "openai/gpt-4o", "api_key": api_key},
+            blocked=False,
+        )
+
+    monkeypatch.setattr(
+        ps.proxy_config,
+        "_get_models_from_db",
+        AsyncMock(return_value=[row("bad", "os.environ/STORE_MODEL_IN_DB"), row("good", "sk-good")]),
+    )
+    seen = AsyncMock(return_value=None)
+    monkeypatch.setattr(ProxyStartupEvent, "_load_heuristic_v1_tuning_baselines", seen)
+
+    result = await ProxyStartupEvent.enforce_heuristic_v1_tuning_baseline(
+        prisma_client=MagicMock(), llm_router=None, limit=1
+    )
+
+    assert result is None
+    assert [d["model_info"]["id"] for d in seen.await_args.args[1]] == ["good"]
 
 
 # ---------------------------------------------------------------------------
