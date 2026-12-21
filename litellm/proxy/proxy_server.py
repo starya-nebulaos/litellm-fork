@@ -1165,6 +1165,10 @@ async def _initialize_shared_aiohttp_session():
     try:
         from aiohttp import ClientSession, DummyCookieJar, TCPConnector
 
+        from litellm.llms.custom_httpx.egress_guard import (
+            guarded_tcp_connector_class,
+            private_egress_blocking_enabled,
+        )
         from litellm.llms.custom_httpx.http_handler import (
             _build_aiohttp_keepalive_socket_factory,
         )
@@ -1183,7 +1187,9 @@ async def _initialize_shared_aiohttp_session():
         if socket_factory is not None:
             connector_kwargs["socket_factory"] = socket_factory
 
-        connector: Final = TCPConnector(**connector_kwargs)
+        # The shared session only ever carries provider calls (route_llm_request).
+        connector_class: Final = guarded_tcp_connector_class() if private_egress_blocking_enabled() else TCPConnector
+        connector: Final = connector_class(**connector_kwargs)
         session: Final = ClientSession(connector=connector, cookie_jar=DummyCookieJar())
 
         verbose_proxy_logger.info(
