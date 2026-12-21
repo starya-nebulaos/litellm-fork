@@ -9143,3 +9143,32 @@ async def test_websocket_auth_hands_the_reservation_to_the_socket_state():
     assert result.budget_reservation == reservation
     assert websocket.state.budget_reservation is reservation
     assert websocket.scope["state"]["budget_reservation"] is reservation
+
+
+@pytest.mark.asyncio
+async def test_builder_marks_an_unknown_key_as_authentication_failure():
+    """GHSA-pr9m-xfj5-j534: a refusal before any key matched is stamped, so the
+    failure spend logger leaves no row built from the unauthenticated body."""
+    from litellm.proxy.auth.auth_exception_handler import UserAPIKeyAuthExceptionHandler
+    from litellm.proxy.auth.auth_utils import is_authentication_failure
+
+    missing_key_error = ProxyException(
+        message="Authentication Error, Invalid proxy server token passed. key=..., not found in db.",
+        type=ProxyErrorTypes.token_not_found_in_db,
+        param="key",
+        code=status.HTTP_401_UNAUTHORIZED,
+    )
+    seen: list[Exception] = []
+    real_handler = UserAPIKeyAuthExceptionHandler._handle_authentication_error
+
+    async def _capture(*args, **kwargs):
+        seen.append(kwargs["e"])
+        return await real_handler(*args, **kwargs)
+
+    with (
+        patch.object(UserAPIKeyAuthExceptionHandler, "_handle_authentication_error", side_effect=_capture),
+        pytest.raises(ProxyException),
+    ):
+        await _run_builder_with_key_lookup(AsyncMock(side_effect=missing_key_error))
+
+    assert seen and is_authentication_failure(seen[0])

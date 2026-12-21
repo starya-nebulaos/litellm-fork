@@ -15,13 +15,18 @@ from litellm.litellm_core_utils.core_helpers import (
     get_litellm_metadata_from_kwargs,
 )
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import guardrail_information_cost
+from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import (
+    guardrail_entries,
+    guardrail_information_cost,
+    proxy_recorded_entries,
+)
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import (
     get_key_object,
     get_team_object,
     log_db_metrics,
 )
+from litellm.proxy.auth.auth_utils import is_authentication_failure
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.db.db_spend_update_writer import (
@@ -91,6 +96,50 @@ def _proxy_spend_writer() -> DBSpendUpdateWriter:
     return proxy_logging_obj.db_spend_update_writer
 
 
+_GUARDRAIL_INFORMATION_KEY: Final = "standard_logging_guardrail_information"
+
+
+def _billable_guardrail_entries(request_data: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    """Guardrail entries recorded by the proxy itself, from the first bucket that has any."""
+    for bucket in ("metadata", "litellm_metadata"):
+        fields = request_data.get(bucket)
+        if isinstance(fields, Mapping):
+            entries = proxy_recorded_entries(fields.get(_GUARDRAIL_INFORMATION_KEY))
+            if entries:
+                return entries
+    return ()
+
+
+def _with_billed_guardrail_information(
+    metadata: Mapping[str, object], entries: tuple[Mapping[str, object], ...]
+) -> dict:  # mutable-ok: becomes litellm_params["metadata"] of the failure row
+    """Copy of ``metadata`` whose guardrail entries are exactly the billed ones."""
+    others: Final = {key: value for key, value in metadata.items() if key != _GUARDRAIL_INFORMATION_KEY}
+    return {**others, _GUARDRAIL_INFORMATION_KEY: list(entries)} if entries else others
+
+
+def _failure_spend_snapshot(
+    failure_snapshot: object, billed: tuple[Mapping[str, object], ...]
+) -> Mapping[str, object] | None:
+    """The failure row's payload with its guardrail verdicts limited to what it bills.
+
+    Verdicts the row does not bill (a caller-supplied entry the logging object
+    picked up from request metadata, for one) stay visible but are flagged
+    ``guardrail_cost_in_spend: False`` so nothing reading the row prices them.
+    """
+    if not isinstance(failure_snapshot, Mapping):
+        return None
+    previous: Final = guardrail_entries(failure_snapshot.get("guardrail_information"))
+    if not previous and not billed:
+        return None
+    report_only: Final = [
+        {**entry, "guardrail_cost_in_spend": False}
+        for entry in previous
+        if isinstance(entry, Mapping) and not any(entry is item for item in billed) and entry not in billed
+    ]
+    return {**failure_snapshot, "guardrail_information": [*report_only, *billed]}
+
+
 class _ProxyDBLogger(CustomLogger):
     def __init__(
         self,
@@ -154,7 +203,8 @@ class _ProxyDBLogger(CustomLogger):
 
         request_route: Final = user_api_key_dict.request_route
         if (
-            _ProxyDBLogger._should_track_errors_in_db() is False
+            is_authentication_failure(original_exception)
+            or _ProxyDBLogger._should_track_errors_in_db() is False
             or request_route is not None
             and not (
                 RouteChecks.is_llm_api_route(route=request_route) or RouteChecks.is_info_route(route=request_route)
@@ -191,17 +241,14 @@ class _ProxyDBLogger(CustomLogger):
             metadata=_metadata, original_exception=original_exception
         )
 
+        # GHSA-9wxp-g93x-vmcv: only guardrail entries the proxy recorded itself
+        # are billed (and persisted) on a failure row. A request rejected at
+        # authentication still carries its raw body here, so any
+        # ``standard_logging_guardrail_information`` it supplied is dropped.
+        billable_guardrail_entries: Final = _billable_guardrail_entries(request_data)
+
         existing_metadata: Final[dict] = request_data.get("metadata", None) or {}
         existing_metadata.update(_metadata)
-
-        litellm_metadata_bucket: Final = request_data.get("litellm_metadata")
-        if (
-            isinstance(litellm_metadata_bucket, dict)
-            and "standard_logging_guardrail_information" not in existing_metadata
-        ):
-            guardrail_info: Final = litellm_metadata_bucket.get("standard_logging_guardrail_information")
-            if guardrail_info is not None:
-                existing_metadata["standard_logging_guardrail_information"] = guardrail_info
 
         if "litellm_params" not in request_data:
             request_data["litellm_params"] = {}
@@ -216,7 +263,11 @@ class _ProxyDBLogger(CustomLogger):
         request_data["litellm_params"]["proxy_server_request"] = (
             request_data.get("proxy_server_request") or existing_litellm_params.get("proxy_server_request") or {}
         )
-        request_data["litellm_params"]["metadata"] = existing_metadata
+        # Other failure callbacks keep seeing the request's own buckets; the
+        # spend row only persists the entries it bills.
+        request_data["litellm_params"]["metadata"] = _with_billed_guardrail_information(
+            existing_metadata, billable_guardrail_entries
+        )
 
         # Preserve model name and custom_llm_provider
         if "model" not in request_data:
@@ -255,7 +306,11 @@ class _ProxyDBLogger(CustomLogger):
             else 0.0
         )
         recovered_response_cost: Final = recovered_stream_cost + guardrail_information_cost(
-            existing_metadata.get("standard_logging_guardrail_information")
+            list(billable_guardrail_entries)
+        )
+
+        failure_snapshot: Final = _failure_spend_snapshot(
+            request_data.get("standard_logging_object"), billable_guardrail_entries
         )
 
         await self._spend_writer().update_database(
@@ -264,7 +319,11 @@ class _ProxyDBLogger(CustomLogger):
             user_id=user_api_key_dict.user_id,
             end_user_id=user_api_key_dict.end_user_id,
             team_id=user_api_key_dict.team_id,
-            kwargs=request_data,
+            kwargs=(
+                request_data
+                if failure_snapshot is None
+                else {**request_data, "standard_logging_object": failure_snapshot}
+            ),
             completion_response=original_exception,
             start_time=actual_start_time,
             end_time=datetime.now(),

@@ -146,6 +146,32 @@ def guardrail_information_cost(guardrail_information: object) -> float:
     return _validated_entry_cost(guardrail_information)
 
 
+class ProxyRecordedGuardrailInformation(dict):
+    """A guardrail entry the proxy built itself. Request JSON can never construct one.
+
+    Backport of upstream GHSA-9wxp-g93x-vmcv: a failed request (including one
+    rejected at authentication) bills only entries carrying this marker, so a
+    ``standard_logging_guardrail_information`` value supplied in the request
+    body is never billed.
+    """
+
+
+def proxy_recorded(entry: Mapping[str, object]) -> "ProxyRecordedGuardrailInformation":
+    return ProxyRecordedGuardrailInformation(entry)
+
+
+def guardrail_entries(raw: object) -> tuple[object, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, (list, tuple)):
+        return tuple(raw)
+    return (raw,)
+
+
+def proxy_recorded_entries(raw: object) -> tuple[ProxyRecordedGuardrailInformation, ...]:
+    return tuple(entry for entry in guardrail_entries(raw) if isinstance(entry, ProxyRecordedGuardrailInformation))
+
+
 def cost_breakdown_with_guardrail(cost_breakdown: CostBreakdown | None, guardrail_cost: float) -> CostBreakdown | None:
     if guardrail_cost <= 0.0:
         return cost_breakdown

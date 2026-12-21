@@ -4,6 +4,8 @@ and ``_handle_logging_proxy_only_error``."""
 from __future__ import annotations
 
 import asyncio
+import json
+from collections.abc import Mapping
 from datetime import datetime
 from types import MappingProxyType
 from typing import Final
@@ -11,14 +13,21 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import HTTPException
+from starlette.requests import Request
 
 import litellm
 from litellm.constants import PROXY_REJECTED_BEFORE_ROUTING_KEY
 from litellm.exceptions import GuardrailRaisedException
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.proxy._types import ProxyErrorTypes, UserAPIKeyAuth
+from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import proxy_recorded
+from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
+from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+from litellm.proxy.hooks.proxy_track_cost_callback import _ProxyDBLogger
+from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
 from litellm.proxy.utils import ProxyLogging
-from litellm.types.utils import CachingDetails
+from litellm.types.utils import CachingDetails, StandardLoggingGuardrailInformation
+from litellm.utils import Rules, function_setup
 
 
 @pytest.fixture(autouse=True)
@@ -151,7 +160,9 @@ async def test_post_call_failure_hook_attributes_single_router_deployment(
 
 
 @pytest.mark.asyncio
-async def test_pre_routing_reject_spend_log_keeps_public_model_group(proxy_logging, make_user_api_key_auth, monkeypatch):
+async def test_pre_routing_reject_spend_log_keeps_public_model_group(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
     from litellm.proxy import proxy_server
     from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 
@@ -713,13 +724,18 @@ async def test_post_call_failure_hook_non_http_exception_in_callback_swallowed(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("logging_value", (None, "caller-controlled", {"baseline_cache_context": "untrusted"}))  # mutable-ok: emulate an untrusted JSON request field
+@pytest.mark.parametrize(
+    "logging_value", (None, "caller-controlled", {"baseline_cache_context": "untrusted"})
+)  # mutable-ok: emulate an untrusted JSON request field
 async def test_terminal_baseline_cleanup_ignores_missing_or_untrusted_logging(
     proxy_logging: ProxyLogging, monkeypatch: pytest.MonkeyPatch, logging_value: object
 ) -> None:
     monkeypatch.setattr(litellm, "callbacks", ())
     proxy_logging.alert_types = []  # mutable-ok: disable optional alert sinks for this boundary test  # rebind-ok: isolate the fixture-owned alert configuration
-    request_data: Final = {"litellm_call_id": "untrusted-logging", "litellm_logging_obj": logging_value}  # mutable-ok: the production failure owner removes internal fields in place
+    request_data: Final = {
+        "litellm_call_id": "untrusted-logging",
+        "litellm_logging_obj": logging_value,
+    }  # mutable-ok: the production failure owner removes internal fields in place
     result: Final = await proxy_logging.post_call_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # exercise the existing proxy terminal owner with its legacy request dictionary contract
         request_data=request_data,
         original_exception=ValueError("original provider failure"),
@@ -916,7 +932,9 @@ async def test_post_call_failure_hook_guardrail_block_fires_failure_callback(
             self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
         ) -> None:
             standard_logging_object = kwargs.get("standard_logging_object")
-            recorded.append(standard_logging_object.get("status") if isinstance(standard_logging_object, dict) else None)
+            recorded.append(
+                standard_logging_object.get("status") if isinstance(standard_logging_object, dict) else None
+            )
 
     monkeypatch.setattr(litellm, "_async_failure_callback", [_StatusRecorder()])
     logging_obj = LiteLLMLoggingObj(
@@ -944,3 +962,115 @@ async def test_post_call_failure_hook_guardrail_block_fires_failure_callback(
     await asyncio.sleep(0)
     await asyncio.sleep(0)
     assert recorded == ["failure"]
+
+
+# --- Backported from upstream f37c5a0103 (tests/unit/proxy/utils/proxy_logging/test_post_call_failure_hook.py) ---
+_KEY: Final = "standard_logging_guardrail_information"
+
+
+_CLIENT_MADE: Final = {"guardrail_name": "client-made", "guardrail_cost": 1000.0}
+
+
+_PROXY_RECORDED: Final = proxy_recorded(
+    StandardLoggingGuardrailInformation(guardrail_name="real-scan", guardrail_cost=0.0003)
+)
+
+
+_BUCKETS: Final = ("metadata", "litellm_metadata")
+
+
+class _ListsSeen(CustomLogger):
+    seen: tuple[tuple[str, ...], ...] = ()
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict,  # mutable-ok: CustomLogger's own signature
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> None:
+        self.seen = (*self.seen, tuple(json.dumps(request_data.get(name, {}).get(_KEY)) for name in _BUCKETS))
+
+
+async def _billed_failure(
+    proxy_logging: ProxyLogging, request_data: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> tuple[float, Mapping[str, object], tuple[str, ...], tuple[tuple[str, ...], ...]]:
+    writer: Final = MagicMock(spec=DBSpendUpdateWriter, update_database=AsyncMock())
+    seen: Final = _ListsSeen()
+    monkeypatch.setattr(litellm, "callbacks", [seen, _ProxyDBLogger(spend_writer=lambda: writer), seen])
+    await proxy_logging.post_call_failure_hook(
+        request_data=dict(request_data),
+        original_exception=HTTPException(status_code=400, detail="rejected"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="k", request_route="/chat/completions"),
+        route="/chat/completions",
+    )
+    billed: Final = writer.update_database.await_args.kwargs
+    snapshot: Final = (billed["kwargs"].get("standard_logging_object") or {}).get("guardrail_information") or []
+    row_metadata: Final = billed["kwargs"]["litellm_params"]["metadata"]
+    # Fork: unbilled verdicts stay in the row for observability, flagged as not priced.
+    priced: Final = tuple(e["guardrail_name"] for e in snapshot if e.get("guardrail_cost_in_spend") is not False)
+    return billed["response_cost"], row_metadata, priced, seen.seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "buckets",
+    [{"metadata": [_CLIENT_MADE, _PROXY_RECORDED]}, {"litellm_metadata": [_CLIENT_MADE, _PROXY_RECORDED]}],
+    ids=["metadata", "litellm_metadata"],
+)
+async def test_callbacks_around_the_spend_logger_see_every_guardrail_entry_unfiltered(
+    proxy_logging: ProxyLogging, monkeypatch: pytest.MonkeyPatch, buckets: Mapping[str, object]
+) -> None:
+    request_data: Final = {"model": "m", "messages": [], **{name: {_KEY: value} for name, value in buckets.items()}}
+    sent: Final = tuple(json.dumps(buckets.get(name)) for name in _BUCKETS)
+    lifted_into_metadata: Final = sent[0] if "metadata" in buckets else sent[1]
+
+    cost, _, snapshot, (before, after) = await _billed_failure(proxy_logging, request_data, monkeypatch)
+
+    # Fork: the spend logger never rewrites the request buckets, so later callbacks see them as sent.
+    assert lifted_into_metadata in sent
+    assert (before, after) == (sent, sent)
+    assert (cost, snapshot) == (0.0003, ("real-scan",))
+
+
+@pytest.mark.asyncio
+async def test_failed_request_with_a_logging_object_bills_the_cost_a_real_guardrail_recorded(
+    proxy_logging: ProxyLogging, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logging_obj: Final = function_setup("acompletion", Rules(), datetime(2026, 1, 1), litellm_call_id="call-1")[0]
+    request_data: Final = {"model": "m", "messages": [], "metadata": {}, "litellm_logging_obj": logging_obj}
+    CustomGuardrail(guardrail_name="real-scan").add_standard_logging_guardrail_information_to_request_data(
+        guardrail_json_response={},
+        request_data=request_data,
+        guardrail_status="guardrail_intervened",
+        tracing_detail={"guardrail_cost": 0.0003},
+    )
+
+    cost, _, snapshot, _ = await _billed_failure(proxy_logging, request_data, monkeypatch)
+
+    assert (cost, snapshot) == (0.0003, ("real-scan",))
+
+
+# --- Backported from upstream f37c5a0103 (tests/unit/proxy/utils/proxy_logging/test_post_call_failure_hook.py) ---
+@pytest.mark.asyncio
+async def test_rejected_missing_session_id_request_does_not_bill_client_supplied_guardrail_cost(
+    proxy_logging: ProxyLogging, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request_data: Final = {"model": "gpt-4o", "messages": [], "metadata": {_KEY: [_CLIENT_MADE]}}
+
+    with pytest.raises(ProxyException) as rejected:
+        await add_litellm_data_to_request(
+            data=request_data,
+            request=Request({"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []}),
+            user_api_key_dict=UserAPIKeyAuth(api_key="k"),
+            proxy_config=MagicMock(),
+            general_settings={"missing_session_id": "reject"},
+        )
+    cost, row_metadata, snapshot, _ = await _billed_failure(proxy_logging, request_data, monkeypatch)
+
+    assert (rejected.value.code, rejected.value.message) == (
+        "400",
+        "Request has no session id. Send an `x-litellm-session-id` header or `metadata.session_id`."
+        " Required by `general_settings.missing_session_id: reject`.",
+    )
+    assert (cost, row_metadata.get(_KEY), snapshot) == (0.0, None, ())

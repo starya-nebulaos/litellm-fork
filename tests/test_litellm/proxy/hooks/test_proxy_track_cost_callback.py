@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -10,6 +11,7 @@ import pytest
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
+from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import proxy_recorded
 from litellm.proxy._types import SpendLogsPayload, UserAPIKeyAuth
 from litellm.proxy.collector import SpendEventConsumer
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
@@ -23,11 +25,11 @@ from litellm.proxy.hooks.proxy_track_cost_callback import (
     run_spend_event,
 )
 from litellm.proxy.route_llm_request import ProxyModelNotFoundError
-from litellm.proxy.utils import ProxyUpdateSpend
 from litellm.proxy.spend_tracking.spend_event import SpendEventDecodeError, build_spend_event, decode_spend_event
 from litellm.proxy.spend_tracking.spend_event_producer import SpendEventProducer, UnixAddress
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
-from litellm.types.utils import CallTypes, LiteLLMBatch, ModelResponse, Usage
+from litellm.proxy.utils import ProxyUpdateSpend
+from litellm.types.utils import CallTypes, LiteLLMBatch, ModelResponse, StandardLoggingGuardrailInformation, Usage
 
 
 @pytest.mark.asyncio
@@ -105,11 +107,13 @@ async def test_async_post_call_failure_hook_carries_guardrail_info_from_litellm_
     """
     logger = _ProxyDBLogger()
     guardrail_info = [
-        {
-            "guardrail_name": "bedrock-guard",
-            "guardrail_status": "guardrail_intervened",
-            "guardrail_usage": {"topicPolicyUnits": 1, "contentPolicyUnits": 1},
-        }
+        proxy_recorded(
+            {
+                "guardrail_name": "bedrock-guard",
+                "guardrail_status": "guardrail_intervened",
+                "guardrail_usage": {"topicPolicyUnits": 1, "contentPolicyUnits": 1},
+            }
+        )
     ]
     request_data = {
         "model": "gpt-4",
@@ -137,12 +141,14 @@ async def test_async_post_call_failure_hook_carries_guardrail_info_from_litellm_
 @pytest.mark.asyncio
 async def test_async_post_call_failure_hook_does_not_clobber_guardrail_info_in_metadata():
     logger = _ProxyDBLogger()
-    metadata_bucket_info = [{"guardrail_name": "from-metadata-bucket"}]
+    metadata_bucket_info = [proxy_recorded({"guardrail_name": "from-metadata-bucket"})]
     request_data = {
         "model": "gpt-4",
         "messages": [{"role": "user", "content": "Hello"}],
         "metadata": {"standard_logging_guardrail_information": metadata_bucket_info},
-        "litellm_metadata": {"standard_logging_guardrail_information": [{"guardrail_name": "from-litellm-bucket"}]},
+        "litellm_metadata": {
+            "standard_logging_guardrail_information": [proxy_recorded({"guardrail_name": "from-litellm-bucket"})]
+        },
         "proxy_server_request": {"request_id": "test_request_id"},
     }
 
@@ -171,12 +177,14 @@ async def test_async_post_call_failure_hook_bills_guardrail_cost_on_blocked_requ
         "messages": [{"role": "user", "content": "Hello"}],
         "metadata": {
             "standard_logging_guardrail_information": [
-                {
-                    "guardrail_name": "bedrock-guard",
-                    "guardrail_status": "guardrail_intervened",
-                    "guardrail_usage": {"topicPolicyUnits": 1, "contentPolicyUnits": 1},
-                    "guardrail_cost": 0.0003,
-                }
+                proxy_recorded(
+                    {
+                        "guardrail_name": "bedrock-guard",
+                        "guardrail_status": "guardrail_intervened",
+                        "guardrail_usage": {"topicPolicyUnits": 1, "contentPolicyUnits": 1},
+                        "guardrail_cost": 0.0003,
+                    }
+                )
             ]
         },
         "proxy_server_request": {"request_id": "test_request_id"},
@@ -203,7 +211,9 @@ async def test_async_post_call_failure_hook_adds_guardrail_cost_to_recovered_str
         "messages": [{"role": "user", "content": "Hello"}],
         "metadata": {
             "standard_logging_guardrail_information": [
-                {"guardrail_name": "bedrock-guard", "guardrail_status": "success", "guardrail_cost": 0.0003}
+                proxy_recorded(
+                    {"guardrail_name": "bedrock-guard", "guardrail_status": "success", "guardrail_cost": 0.0003}
+                )
             ]
         },
         "proxy_server_request": {"request_id": "test_request_id"},
@@ -2712,3 +2722,97 @@ async def test_track_cost_callback_failure_alert_never_carries_request_metadata_
         assert "headers" in failure_debug_lines[0]
     else:
         assert failure_debug_lines == []
+
+
+# --- Backported from upstream f37c5a0103 (tests/unit/proxy/hooks/test_proxy_track_cost_callback.py) ---
+_KEY: Final = "standard_logging_guardrail_information"
+
+
+_CLIENT_MADE: Final = {"guardrail_name": "client-made", "guardrail_cost": 1000.0}
+
+
+_PROXY_RECORDED: Final = proxy_recorded(
+    StandardLoggingGuardrailInformation(guardrail_name="real-scan", guardrail_cost=0.0003)
+)
+
+
+_PROXY_FREE: Final = proxy_recorded(StandardLoggingGuardrailInformation(guardrail_name="free-scan", guardrail_cost=0.0))
+
+
+_PROXY_OTHER: Final = proxy_recorded(
+    StandardLoggingGuardrailInformation(guardrail_name="other-scan", guardrail_cost=0.0005)
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("buckets", "expected_cost", "expected_row"),
+    [
+        ({"metadata": [_CLIENT_MADE]}, 0.0, ()),
+        ({"litellm_metadata": [_CLIENT_MADE]}, 0.0, ()),
+        ({"metadata": _CLIENT_MADE}, 0.0, ()),
+        ({"metadata": [{"guardrail_cost": 1e308}, {"guardrail_cost": 1e308}]}, 0.0, ()),
+        ({"metadata": [_PROXY_RECORDED, _CLIENT_MADE]}, 0.0003, (_PROXY_RECORDED,)),
+        ({"litellm_metadata": [_CLIENT_MADE, _PROXY_RECORDED]}, 0.0003, (_PROXY_RECORDED,)),
+        ({"metadata": [_CLIENT_MADE], "litellm_metadata": [_PROXY_RECORDED]}, 0.0003, (_PROXY_RECORDED,)),
+        ({"metadata": [_PROXY_FREE, _CLIENT_MADE]}, 0.0, (_PROXY_FREE,)),
+        ({"metadata": _PROXY_RECORDED}, 0.0003, (_PROXY_RECORDED,)),
+        ({"metadata": [_PROXY_RECORDED], "litellm_metadata": [_PROXY_OTHER]}, 0.0003, (_PROXY_RECORDED,)),
+    ],
+    ids=["meta", "litellm", "bare_dict", "inf", "mixed", "mixed_lm", "split", "free", "proxy_dict", "both_marked"],
+)
+async def test_failed_request_bills_only_guardrail_cost_the_proxy_recorded(
+    buckets: Mapping[str, object],
+    expected_cost: float,
+    expected_row: tuple[StandardLoggingGuardrailInformation, ...],
+) -> None:
+    writer: Final = MagicMock(spec=DBSpendUpdateWriter, update_database=AsyncMock())
+    request_data: Final = {
+        "model": "gpt-4",
+        "standard_logging_object": {},
+        **{name: {_KEY: value} for name, value in buckets.items()},
+    }
+
+    await _ProxyDBLogger(spend_writer=lambda: writer).async_post_call_failure_hook(
+        request_data=request_data,
+        original_exception=Exception("rejected"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="test_api_key"),
+    )
+
+    billed: Final = writer.update_database.call_args.kwargs
+    assert billed["response_cost"] == expected_cost
+    assert billed["kwargs"]["litellm_params"]["metadata"].get(_KEY) == (list(expected_row) or None)
+
+
+# --- Fork: GHSA-pr9m-xfj5-j534 (upstream #54608) ---
+
+
+@pytest.mark.asyncio
+async def test_failure_that_never_authenticated_writes_no_spend_log_row() -> None:
+    from litellm.proxy.auth.auth_utils import is_authentication_failure, mark_authentication_failure
+
+    writer: Final = MagicMock(spec=DBSpendUpdateWriter, update_database=AsyncMock())
+    rejected: Final = Exception("Invalid proxy server token passed")
+    mark_authentication_failure(rejected)
+
+    await _ProxyDBLogger(spend_writer=lambda: writer).async_post_call_failure_hook(
+        request_data={"model": "gpt-4", "metadata": {"user": {"$injected": "x"}, _KEY: [_CLIENT_MADE]}},
+        original_exception=rejected,
+        user_api_key_dict=UserAPIKeyAuth(request_route="/chat/completions"),
+    )
+
+    assert is_authentication_failure(rejected)
+    writer.update_database.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_failure_after_authentication_still_writes_its_spend_log_row() -> None:
+    writer: Final = MagicMock(spec=DBSpendUpdateWriter, update_database=AsyncMock())
+
+    await _ProxyDBLogger(spend_writer=lambda: writer).async_post_call_failure_hook(
+        request_data={"model": "gpt-4", "metadata": {}},
+        original_exception=Exception("budget exceeded"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-real", request_route="/chat/completions"),
+    )
+
+    writer.update_database.assert_awaited_once()
