@@ -4739,3 +4739,42 @@ async def test_shutdown_drain_that_lands_before_the_interrupted_tag_commit_resol
     assert redis_buffer.restored == [drained], "a tag batch whose COMMIT came back failed must be restored to Redis"
     (upsert,) = _daily_upserts(final_db, "LiteLLM_DailyTagSpend")
     assert _row_values(upsert, "api_requests") == [1]
+
+
+# --- Backported from upstream a945330dca (tests/unit/proxy/db/test_db_spend_update_writer.py) ---
+@pytest.mark.asyncio
+async def test_update_database_conforms_post_logging_payload_overrides() -> None:
+    writer: Final = DBSpendUpdateWriter()
+    writer._batch_database_updates = AsyncMock()
+    prisma: Final = _tool_usage_prisma()
+
+    with (
+        patch(
+            "litellm.proxy.proxy_server.disable_spend_logs", False
+        ),  # test-quality-ok: update_database reads this proxy_server module global at call time; no injection seam
+        patch(
+            "litellm.proxy.proxy_server.prisma_client", prisma
+        ),  # test-quality-ok: update_database reads this proxy_server module global at call time; no injection seam
+        patch(
+            "litellm.proxy.proxy_server.litellm_proxy_budget_name", "test-budget"
+        ),  # test-quality-ok: update_database reads this proxy_server module global at call time; no injection seam
+    ):
+        await writer.update_database(
+            token="test-token",
+            user_id="test-user",
+            end_user_id=None,
+            team_id=["t1"],  # pyright: ignore[reportArgumentType]  # simulates untyped list from request/header
+            org_id=["o1"],  # pyright: ignore[reportArgumentType]  # simulates untyped list from request/header
+            kwargs={"model": "gpt-4", "custom_llm_provider": "openai"},
+            completion_response={},
+            start_time=datetime.now(timezone.utc),
+            end_time=datetime.now(timezone.utc),
+            response_cost=[1.0],  # pyright: ignore[reportArgumentType]  # simulates untyped list from caller
+        )
+        await asyncio.sleep(0)
+
+    assert len(prisma.spend_log_transactions) == 1
+    queued_row: Final = prisma.spend_log_transactions[0]
+    assert queued_row["spend"] == 0
+    assert queued_row["team_id"] is None
+    assert queued_row["organization_id"] is None

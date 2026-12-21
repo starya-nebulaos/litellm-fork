@@ -1,3 +1,4 @@
+from decimal import Decimal
 import asyncio
 import datetime
 import json
@@ -5281,3 +5282,88 @@ def test_baseline_estimate_metadata_comes_from_the_logging_stamp() -> None:
     assert result["autorouter_savings_estimate"] == recorded
     absent: Final = _get_spend_logs_metadata({"autorouter_savings_estimate": supplied})  # mutable-ok: legacy metadata helper accepts dicts
     assert absent["autorouter_savings_estimate"] is None
+
+
+# --- Backported from upstream a945330dca (tests/unit/proxy/spend_tracking/test_spend_tracking_utils.py) ---
+_FIELD_TEST_STARTED: Final = datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+
+
+_FIELD_TEST_FINISHED: Final = datetime.datetime(2026, 1, 2, 3, 4, 6, tzinfo=timezone.utc)
+
+
+_LIST_OF_DICTS: Final = [{"k": "v"}]
+
+
+def _kwargs_carrying_field(where: str, field: str, value: object) -> Mapping[str, object]:
+    metadata: Final = {"user_api_key": "sk-test", **({field: value} if where == "metadata" else {})}
+    litellm_params: Final = {"metadata": metadata, **({field: value} if where == "litellm_params" else {})}
+    return {"model": "gpt-4o", "litellm_params": litellm_params, **({field: value} if where == "kwargs" else {})}
+
+
+def _logged_field_payload(kwargs: Mapping[str, object], response_obj: object = None) -> SpendLogsPayload:
+    return get_logging_payload(
+        kwargs=dict(kwargs),
+        response_obj={"id": "r"} if response_obj is None else response_obj,
+        start_time=_FIELD_TEST_STARTED,
+        end_time=_FIELD_TEST_FINISHED,
+    )
+
+
+@patch("litellm.proxy.proxy_server.master_key", None)
+@patch("litellm.proxy.proxy_server.general_settings", {})
+@pytest.mark.parametrize(
+    "where, field, column",
+    [
+        ("kwargs", "agent_id", "agent_id"),
+        ("metadata", "agent_id", "agent_id"),
+        ("kwargs", "custom_llm_provider", "custom_llm_provider"),
+        ("litellm_params", "api_base", "api_base"),
+        ("metadata", "user_api_key_team_id", "team_id"),
+        ("metadata", "user_api_key_org_id", "organization_id"),
+        ("metadata", "user_api_key_user_id", "user"),
+        ("metadata", "requester_ip_address", "requester_ip_address"),
+    ],
+)
+def test_a_list_in_a_request_field_is_written_as_an_empty_optional_column(where: str, field: str, column: str) -> None:
+    payload: Final = _logged_field_payload(_kwargs_carrying_field(where, field, _LIST_OF_DICTS))
+
+    assert payload[column] is None
+
+
+@patch("litellm.proxy.proxy_server.master_key", None)
+@patch("litellm.proxy.proxy_server.general_settings", {})
+def test_a_list_in_each_required_number_column_is_written_as_zero() -> None:
+    usage: Final = {"total_tokens": [1], "prompt_tokens": ("x",), "completion_tokens": {1}}
+    kwargs: Final = {**_kwargs_carrying_field("kwargs", "x", None), "response_cost": [0.5]}
+
+    payload: Final = _logged_field_payload(kwargs, response_obj={"id": "r", "usage": usage})
+
+    assert (payload["total_tokens"], payload["prompt_tokens"], payload["completion_tokens"], payload["spend"]) == (
+        0,
+        0,
+        0,
+        0,
+    )
+
+
+@patch("litellm.proxy.proxy_server.master_key", None)
+@patch("litellm.proxy.proxy_server.general_settings", {})
+def test_legitimate_values_in_scalar_columns_are_written_unchanged() -> None:
+    usage: Final = {"total_tokens": 12.0, "prompt_tokens": True, "completion_tokens": 3}
+    kwargs: Final = {
+        **_kwargs_carrying_field("kwargs", "agent_id", "agent-1"),
+        "response_cost": Decimal("0.0042"),
+        "custom_llm_provider": "openai",
+    }
+
+    payload: Final = _logged_field_payload(kwargs, response_obj={"id": "r", "usage": usage})
+
+    assert payload["total_tokens"] == 12.0 and isinstance(payload["total_tokens"], float)
+    assert payload["prompt_tokens"] is True
+    assert payload["completion_tokens"] == 3
+    assert payload["spend"] == Decimal("0.0042") and isinstance(payload["spend"], Decimal)
+    assert payload["agent_id"] == "agent-1"
+    assert payload["custom_llm_provider"] == "openai"
+    assert payload["startTime"] == _FIELD_TEST_STARTED
+    assert payload["completionStartTime"] == _FIELD_TEST_FINISHED
+    assert payload["request_duration_ms"] == 1000

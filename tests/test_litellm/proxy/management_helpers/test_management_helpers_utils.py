@@ -1,6 +1,7 @@
 import json
 from collections.abc import Mapping
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -47,7 +48,7 @@ async def test_management_otel_span_redacts_mcp_global_env_var_secrets(monkeypat
         ):
             captured["response"] = logging_payload.response
 
-    import litellm.proxy.proxy_server as proxy_server
+    from litellm.proxy import proxy_server
 
     monkeypatch.setattr(proxy_server, "open_telemetry_logger", _FakeOtelLogger())
     monkeypatch.setattr(mgmt_utils, "is_otel_v2_enabled", lambda: False)
@@ -122,7 +123,7 @@ async def test_management_otel_span_redacts_nested_submission_env_var_secrets(
         ):
             captured["response"] = logging_payload.response
 
-    import litellm.proxy.proxy_server as proxy_server
+    from litellm.proxy import proxy_server
 
     monkeypatch.setattr(proxy_server, "open_telemetry_logger", _FakeOtelLogger())
     monkeypatch.setattr(mgmt_utils, "is_otel_v2_enabled", lambda: False)
@@ -1385,3 +1386,38 @@ async def test_add_new_member_runs_every_write_on_the_caller_transaction(new_mem
     prisma_client.db.assert_not_called()
     prisma_client.get_data.assert_not_awaited()
     prisma_client.insert_data.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_max_budget",
+    [{"openai/gpt-4o-mini": {"max_budget": 1.0, "budget_duration": "1d"}}, None],
+    ids=["model-keyed-dict", "none"],
+)
+async def test_clone_team_default_budget_writes_model_max_budget_as_json_text(
+    model_max_budget: Mapping[str, object] | None,
+) -> None:
+    """model_max_budget uses keys like openai/gpt-4o-mini, which aren't GraphQL names, so it goes in as JSON text."""
+    from litellm.proxy.management_helpers.utils import _clone_team_default_budget_for_member
+
+    budget_table: Final = MagicMock()
+    budget_table.find_unique = AsyncMock(
+        return_value=LiteLLM_BudgetTable(budget_id="default", max_budget=5.0, model_max_budget=model_max_budget)
+    )
+    budget_table.create = AsyncMock(return_value=SimpleNamespace(budget_id="clone"))
+
+    budget_id: Final = await _clone_team_default_budget_for_member(
+        prisma_client=MagicMock(),
+        default_team_budget_id="default",
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin"),
+        litellm_proxy_admin_name="admin",
+        tx=SimpleNamespace(litellm_budgettable=budget_table),
+    )
+
+    assert budget_id == "clone"
+    written: Final = budget_table.create.await_args.kwargs["data"]
+    if model_max_budget is None:
+        assert "model_max_budget" not in written
+    else:
+        assert written["model_max_budget"] == json.dumps(model_max_budget)
+    assert written["max_budget"] == 5.0
