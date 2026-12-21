@@ -3,13 +3,14 @@
 
 import os
 from ipaddress import ip_address
-from typing import TYPE_CHECKING, Any, Final, NoReturn
+from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn
 from urllib.parse import ParseResult, urlparse, urlsplit, urlunparse, urlunsplit
 
 from fastapi import HTTPException, Request
 from starlette.types import Scope
 
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.url_utils import async_validate_outbound_url, url_origin
 from litellm.proxy._experimental.mcp_server.auth.token_endpoint_auth import (
     TokenEndpointClientAuth,
     build_token_endpoint_client_auth,
@@ -20,6 +21,31 @@ from litellm.proxy.middleware.per_request_root_path_middleware import get_reques
 
 if TYPE_CHECKING:
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+
+async def validate_mcp_oauth_endpoint(
+    url: str, server: "MCPServer | None", kind: Literal["registration", "token"]
+) -> None:
+    """Refuse an outbound OAuth token/registration URL that points at an internal host.
+
+    GHSA-p8hg-wgxh-3m7x: when an OAuth MCP server's endpoints come from its own
+    discovery document, the server's operator chooses where the proxy sends
+    these (partly unauthenticated) requests. A URL an admin configured
+    explicitly, or one on the same origin as the MCP server URL the admin
+    registered, is used as written; anything else must resolve to a public
+    address (or be listed in ``user_url_allowed_hosts``). Raises ``SSRFError``.
+    """
+    if server is not None and isinstance(url, str) and url_origin(url) is not None:
+        configured: Final = getattr(
+            server, "configured_registration_url" if kind == "registration" else "configured_token_url", None
+        )
+        if isinstance(configured, str) and configured and url == configured:
+            return
+        server_url: Final = getattr(server, "url", None)
+        if isinstance(server_url, str) and url_origin(server_url) == url_origin(url):
+            return
+    await async_validate_outbound_url(url)
+
 
 # RFC 6749 §5.1 / OAuth 2.1 draft-15 §4.1.3: token-endpoint responses
 # must not be cached — both success and error bodies may reveal secrets.

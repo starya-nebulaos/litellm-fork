@@ -822,13 +822,15 @@ class AsyncHTTPHandler:
                 url,
                 data=request_data,
                 json=json,
+        follow_redirects: bool | None = None,
                 params=params,
                 headers=headers,
+        _follow_redirects: Final = follow_redirects if follow_redirects is not None else USE_CLIENT_DEFAULT
                 timeout=timeout,
                 files=files,
                 content=request_content,
             )
-            response: Final = await self.client.send(req, stream=stream)
+            response: Final = await self.client.send(req, stream=stream, follow_redirects=_follow_redirects)
             if stream:
                 _anchor_handler_to(response, self)
             response.raise_for_status()
@@ -860,6 +862,7 @@ class AsyncHTTPHandler:
 
             raise litellm.Timeout(
                 message=f"Connection timed out. Timeout passed={timeout}, time taken={time_delta} seconds",
+                    follow_redirects=follow_redirects,
                 model="default-model-name",
                 llm_provider="litellm-httpx-handler",
                 headers=headers,
@@ -1086,11 +1089,16 @@ class AsyncHTTPHandler:
             url,
             data=request_data,
             json=json,
+        follow_redirects: bool | None = None,
             params=params,
             headers=headers,
             content=request_content,
         )
-        response: Final = await client.send(req, stream=stream)
+        response: Final = await client.send(
+            req,
+            stream=stream,
+            follow_redirects=follow_redirects if follow_redirects is not None else USE_CLIENT_DEFAULT,
+        )
         response.raise_for_status()
         return response
 

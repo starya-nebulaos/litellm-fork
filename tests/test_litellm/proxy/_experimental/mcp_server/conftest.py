@@ -78,3 +78,42 @@ def _mcp_request_ctx():
         return ServerRequestContext(**kwargs)
 
     return _mcp_request_ctx
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_public_dns_for_mcp_tests(monkeypatch):
+    """Outbound MCP OAuth URLs are now SSRF-checked (GHSA-p8hg-wgxh-3m7x).
+
+    Resolve made-up test hostnames to a public address, so tests that never
+    touch the network keep working, while IP literals and localhost resolve to
+    themselves and stay blocked.
+    """
+    import ipaddress
+    import socket
+    import types
+
+    from litellm.litellm_core_utils import url_utils
+
+    real_getaddrinfo = socket.getaddrinfo
+
+    def _getaddrinfo(host, port, *args, **kwargs):
+        if isinstance(host, str):
+            normalized = host.lower().rstrip(".")
+            if normalized in ("localhost", "localhost.localdomain"):
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port or 80))]
+            try:
+                ip = ipaddress.ip_address(normalized)
+            except ValueError:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 80))]
+            family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+            sockaddr = (str(ip), port or 80, 0, 0) if ip.version == 6 else (str(ip), port or 80)
+            return [(family, socket.SOCK_STREAM, 6, "", sockaddr)]
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    # Only the SSRF check sees the fake answers: patching socket.getaddrinfo
+    # globally would send the tests' real connections to that public address.
+    url_utils_socket = types.SimpleNamespace(
+        **{name: getattr(socket, name) for name in dir(socket) if not name.startswith("__")}
+    )
+    url_utils_socket.getaddrinfo = _getaddrinfo
+    monkeypatch.setattr(url_utils, "socket", url_utils_socket)
