@@ -1794,3 +1794,61 @@ def test_mapped_key_jwt_falls_through_to_the_shared_user_budget_attach():
         "the mapped-key branch returns before the shared virtual-key checks, so the "
         "user's per-model budget is never attached and never enforced"
     )
+
+
+# --- Backported from upstream 871c1648fa (tests/unit/proxy/auth/test_user_api_key_auth.py) ---
+from typing import Final  # noqa: E402
+
+from starlette.types import Message  # noqa: E402
+
+_BACKPORT_MASTER_KEY: Final = "sk-backport-master-1234"
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content_type, body",
+    [
+        pytest.param(
+            "Multipart/Form-data; boundary=x",
+            b'{"model": "model-a", "api_base": "http://other-host"}',
+            id="mixed-case-form-label",
+        ),
+        pytest.param(
+            "application/json",
+            '{"model": "model-a", "api_base": "http://other-host"}'.encode("utf-16"),
+            id="utf-16-json",
+        ),
+        pytest.param(
+            "application/x-protobuf",
+            b'{"model": "model-a", "api_base": "http://other-host", "score": NaN}',
+            id="nan-json-under-x-protobuf",
+        ),
+    ],
+)
+async def test_user_api_key_auth_refuses_api_base_however_the_body_is_labelled_or_encoded(
+    content_type: str, body: bytes
+) -> None:
+    from fastapi import Request
+
+    from litellm.proxy._types import ProxyException
+
+    setattr(litellm.proxy.proxy_server, "master_key", _BACKPORT_MASTER_KEY)
+    chunks: Final = iter((body,))
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": next(chunks, b""), "more_body": False}
+
+    request: Final = Request(
+        scope={
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/rerank",
+            "headers": [(b"content-type", content_type.encode())],
+            "query_string": b"",
+        },
+        receive=receive,
+    )
+    request._url = URL(url="/v1/rerank")
+
+    with pytest.raises(ProxyException) as exc_info:
+        await user_api_key_auth(request=request, api_key="Bearer " + _BACKPORT_MASTER_KEY)
+    assert "is not allowed in request body" in exc_info.value.message

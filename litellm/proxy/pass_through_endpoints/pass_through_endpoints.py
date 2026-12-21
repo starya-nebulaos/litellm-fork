@@ -1,4 +1,3 @@
-import ast
 import asyncio
 import copy
 import json
@@ -221,12 +220,12 @@ async def chat_completion_pass_through_endpoint(
     litellm_call_id: Final = resolve_litellm_call_id(request.headers.get("x-litellm-call-id"))
     data = {"litellm_call_id": litellm_call_id}
     try:
-        body: Final = await request.body()
-        body_str: Final = body.decode()
-        try:
-            data = ast.literal_eval(body_str) | data
-        except Exception:
-            data = json.loads(body_str) | data
+        # GHSA-6g5v-v6mm-qqfv: read the body exactly the way auth read it, so
+        # the request body checks applied at sign-in cover every field used here.
+        parsed_body: Final = await _read_request_body(request)
+        if not isinstance(parsed_body, dict):
+            raise ValueError("Request body must be a JSON object")
+        data = {**parsed_body, **data}
 
         data["adapter_id"] = adapter_id
 
