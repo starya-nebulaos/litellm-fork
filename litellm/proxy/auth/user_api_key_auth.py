@@ -81,6 +81,7 @@ from litellm.proxy.auth.auth_utils import (
     get_request_route_template,
     is_invalid_virtual_key_error,
     iter_request_fallback_targets,
+    mark_authentication_failure,
     normalize_request_route,
     pre_db_read_auth_checks,
     request_dispatched_to_pass_through_endpoint,
@@ -2536,6 +2537,10 @@ async def _user_api_key_auth_builder(
             virtual_key_auth_obj.via_virtual_key = True
             return virtual_key_auth_obj
     except Exception as e:
+        if valid_token is None:
+            # No virtual key matched: the request body is the unauthenticated
+            # caller's, so the failure must not become a spend log row.
+            mark_authentication_failure(e)
         return await UserAPIKeyAuthExceptionHandler._handle_authentication_error(
             e=e,
             request=request,

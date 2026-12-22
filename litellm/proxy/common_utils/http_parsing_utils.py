@@ -6,6 +6,7 @@ from typing import Annotated, Any, Final, Union, get_args, get_origin
 
 import orjson
 from fastapi import Request, UploadFile, status
+from python_multipart.multipart import parse_options_header
 from typing_extensions import NotRequired, ReadOnly, Required
 
 from litellm._logging import verbose_proxy_logger
@@ -21,6 +22,7 @@ from litellm.proxy.common_utils.callback_utils import (
 from litellm.types.router import Deployment
 
 _FORM_CONTENT_TYPES: Final[frozenset[str]] = frozenset({"application/x-www-form-urlencoded", "multipart/form-data"})
+_STARLETTE_FORM_MEDIA_TYPES: Final = frozenset(media_type.encode() for media_type in _FORM_CONTENT_TYPES)
 
 _ANNOTATION_QUALIFIERS: Final[frozenset[object]] = frozenset({Annotated, NotRequired, ReadOnly, Required})
 
@@ -41,6 +43,20 @@ def _is_form_content_type(content_type: str) -> bool:
     the auth-time pre-read and the handler's read seeing different payloads.
     """
     return _normalize_media_type(content_type) in _FORM_CONTENT_TYPES
+
+
+def _starlette_parses_form(content_type: str) -> bool:
+    """True iff Starlette's ``request.form()`` really parses this body as a form.
+
+    GHSA-6g5v-v6mm-qqfv: Starlette compares the media type returned by
+    ``python_multipart.parse_options_header`` byte for byte, and that helper only
+    lowercases it when the header has no parameters. A mixed-case form label with
+    a parameter (``Application/X-WWW-Form-Urlencoded; charset=utf-8``) therefore
+    yields an empty ``FormData`` at auth while route handlers read the same bytes
+    as JSON, so body checks ran against ``{}``. Such bodies are read raw here, the
+    way the handlers read them.
+    """
+    return _is_form_content_type(content_type) and parse_options_header(content_type)[0] in _STARLETTE_FORM_MEDIA_TYPES
 
 
 def is_json_content_type(content_type: str) -> bool:
@@ -119,6 +135,34 @@ def coerce_numeric_form_fields(
     }
 
 
+def _is_utf8(body: bytes) -> bool:
+    try:
+        body.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def _json_object_like_starlette(body: bytes) -> dict:
+    """The JSON object Starlette's ``request.json()`` would return for ``body``, else ``{}``."""
+    try:
+        parsed: Final = json.loads(body)
+    except (ValueError, RecursionError):
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    try:
+        json.dumps(parsed, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError as e:
+        raise ProxyException(
+            message=f"Invalid JSON payload: {e}",
+            type="invalid_request_error",
+            param="request_body",
+            code=status.HTTP_400_BAD_REQUEST,
+        ) from e
+    return parsed
+
+
 async def _read_request_body(request: Request | None) -> dict:
     """
     Safely read the request body and parse it as JSON.
@@ -139,9 +183,9 @@ async def _read_request_body(request: Request | None) -> dict:
             return _cached_request_body
 
         _request_headers: Final[dict] = _safe_get_request_headers(request=request)
-        content_type: Final = _request_headers.get("content-type", "")
+        content_type: Final = str(_request_headers.get("content-type", ""))
 
-        if _is_form_content_type(content_type):
+        if _starlette_parses_form(content_type):
             try:
                 form_data: Final = await request.form()
             except Exception as e:
@@ -184,6 +228,14 @@ async def _read_request_body(request: Request | None) -> dict:
                             param="request_body",
                             code=status.HTTP_400_BAD_REQUEST,
                         )
+
+                    if isinstance(body, bytes) and not _is_utf8(body):
+                        # GHSA-6g5v-v6mm-qqfv: Starlette's ``request.json()`` detects
+                        # UTF-16/32 JSON, so a handler can read fields from a body that
+                        # failed to decode here. Read it the same way instead of {}.
+                        parsed_body = _json_object_like_starlette(body)
+                        _safe_set_request_parsed_body(request=request, parsed_body=parsed_body)
+                        return parsed_body
 
                     # First try the standard json module which is more forgiving
                     # First decode bytes to string if needed
@@ -233,8 +285,8 @@ def is_opaque_audio_pass_through_request(route: str, content_type: str) -> bool:
 async def read_raw_json_body(request: Request | None) -> bytes | None:
     if request is None or _safe_get_request_parsed_body(request=request) is None:
         return None
-    content_type: Final = _safe_get_request_headers(request=request).get("content-type", "")
-    if _is_form_content_type(content_type):
+    content_type: Final = str(_safe_get_request_headers(request=request).get("content-type", ""))
+    if _starlette_parses_form(content_type):
         return None
     try:
         return await request.body()

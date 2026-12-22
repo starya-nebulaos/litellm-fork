@@ -42,6 +42,12 @@ from litellm.litellm_core_utils.logging_utils import track_llm_api_timing
 from litellm.litellm_core_utils.request_timeout_resolver import (
     get_configured_request_timeout,
 )
+from litellm.llms.custom_httpx.egress_guard import (
+    caller_is_provider_code,
+    guard_httpx_client,
+    guarded_tcp_connector_class,
+    private_egress_blocking_enabled,
+)
 from litellm.types.llms.custom_http import *
 
 if TYPE_CHECKING:
@@ -616,6 +622,7 @@ class AsyncHTTPHandler:
         shared_session: Optional["ClientSession"] = None,
         transport: httpx.AsyncBaseTransport | None = None,
         follow_redirects: bool = True,
+        block_private_egress: bool | None = None,
     ):
         self.timeout = timeout
         self.event_hooks = event_hooks
@@ -623,6 +630,8 @@ class AsyncHTTPHandler:
         self.shared_session = shared_session
         self.transport = transport
         self.follow_redirects = follow_redirects
+        # None: guard provider calls only, i.e. when built from provider code.
+        self.block_private_egress = caller_is_provider_code(1) if block_private_egress is None else block_private_egress
         self._owns_client = True
         self._client = self.create_client(
             timeout=timeout,
@@ -676,16 +685,18 @@ class AsyncHTTPHandler:
             timeout = _DEFAULT_TIMEOUT
         # Create a client with a connection pool
 
+        guard_egress: Final = self.block_private_egress and private_egress_blocking_enabled()
         transport: Final = AsyncHTTPHandler._create_async_transport(
             ssl_context=ssl_config if isinstance(ssl_config, ssl.SSLContext) else None,
             ssl_verify=ssl_config if isinstance(ssl_config, bool) else None,
             shared_session=shared_session,
+            block_private_egress=guard_egress,
         )
 
         # Get default headers (User-Agent, overridable via LITELLM_USER_AGENT)
         default_headers: Final = get_default_headers()
 
-        return httpx.AsyncClient(
+        client: Final = httpx.AsyncClient(
             transport=transport,
             mounts=AsyncHTTPHandler._create_httpx_proxy_mounts(transport, verify=ssl_config, cert=cert),
             event_hooks=event_hooks,
@@ -697,6 +708,9 @@ class AsyncHTTPHandler:
             follow_redirects=self.follow_redirects,
             http2=http2_enabled(),
         )
+        if guard_egress:
+            guard_httpx_client(client)
+        return client
 
     async def close(self):
         # Close the client when you're done with it
@@ -808,8 +822,10 @@ class AsyncHTTPHandler:
         logging_obj: LiteLLMLoggingObject | None = None,
         files: RequestFiles | None = None,
         content: _RequestContent | None = None,
+        follow_redirects: bool | None = None,
     ):
         start_time: Final = time.time()
+        _follow_redirects: Final = follow_redirects if follow_redirects is not None else USE_CLIENT_DEFAULT
         try:
             if timeout is None:
                 timeout = self.timeout
@@ -828,7 +844,7 @@ class AsyncHTTPHandler:
                 files=files,
                 content=request_content,
             )
-            response: Final = await self.client.send(req, stream=stream)
+            response: Final = await self.client.send(req, stream=stream, follow_redirects=_follow_redirects)
             if stream:
                 _anchor_handler_to(response, self)
             response.raise_for_status()
@@ -846,6 +862,7 @@ class AsyncHTTPHandler:
                     headers=headers,
                     stream=stream,
                     content=content,
+                    follow_redirects=follow_redirects,
                 )
             finally:
                 await new_client.aclose()
@@ -1072,6 +1089,7 @@ class AsyncHTTPHandler:
         headers: dict | None = None,
         stream: bool = False,
         content: _RequestContent | None = None,
+        follow_redirects: bool | None = None,
     ):
         """
         Making POST request for a single connection client.
@@ -1090,7 +1108,11 @@ class AsyncHTTPHandler:
             headers=headers,
             content=request_content,
         )
-        response: Final = await client.send(req, stream=stream)
+        response: Final = await client.send(
+            req,
+            stream=stream,
+            follow_redirects=follow_redirects if follow_redirects is not None else USE_CLIENT_DEFAULT,
+        )
         response.raise_for_status()
         return response
 
@@ -1179,6 +1201,7 @@ class AsyncHTTPHandler:
         ssl_context: ssl.SSLContext | None = None,
         ssl_verify: bool | None = None,
         shared_session: Optional["ClientSession"] = None,
+        block_private_egress: bool = False,
     ) -> LiteLLMAiohttpTransport | AsyncHTTPTransport | None:
         """
         - Creates a transport for httpx.AsyncClient
@@ -1202,6 +1225,7 @@ class AsyncHTTPHandler:
                 ssl_context=ssl_context,
                 ssl_verify=ssl_verify,
                 shared_session=shared_session,
+                block_private_egress=block_private_egress,
             )
 
         #########################################################
@@ -1274,6 +1298,7 @@ class AsyncHTTPHandler:
         ssl_verify: bool | None = None,
         ssl_context: ssl.SSLContext | None = None,
         shared_session: Optional["ClientSession"] = None,
+        block_private_egress: bool = False,
     ) -> LiteLLMAiohttpTransport:
         """
         Creates an AiohttpTransport with RequestNotRead error handling
@@ -1324,13 +1349,22 @@ class AsyncHTTPHandler:
             transport_connector_kwargs["socket_factory"] = socket_factory
 
         def session_factory() -> ClientSession:
+            connector_class: Final = guarded_tcp_connector_class() if block_private_egress else TCPConnector
             return ClientSession(
-                connector=TCPConnector(**transport_connector_kwargs),
+                connector=connector_class(**transport_connector_kwargs),
                 cookie_jar=DummyCookieJar(),
                 trust_env=trust_env,
             )
 
-        # Use shared session if provided and valid
+        # Use shared session if provided and valid. A guarded transport never
+        # borrows a session whose connector does not apply the egress policy.
+        if (
+            shared_session is not None
+            and block_private_egress
+            and not isinstance(shared_session.connector, guarded_tcp_connector_class())
+        ):
+            verbose_logger.debug("SHARED SESSION: not reused, its connector does not block private egress")
+            shared_session = None
         if shared_session is not None and not shared_session.closed:
             verbose_logger.debug("SHARED SESSION: Reusing existing ClientSession (ID: %s)", id(shared_session))
             return LiteLLMAiohttpTransport(
@@ -1382,10 +1416,13 @@ class HTTPHandler:
         ssl_verify: bool | str | None = None,
         disable_default_headers: bool
         | None = False,  # arize phoenix returns different API responses when user agent header in request
+        block_private_egress: bool | None = None,
     ):
         self.timeout = timeout
         self.ssl_verify = ssl_verify
         self.disable_default_headers = disable_default_headers
+        # None: guard provider calls only, i.e. when built from provider code.
+        self.block_private_egress = caller_is_provider_code(1) if block_private_egress is None else block_private_egress
         self._owns_client = client is None
         self._heal_lock = threading.Lock()
         self._client = self.create_client() if client is None else client
@@ -1402,7 +1439,7 @@ class HTTPHandler:
         default_headers: Final = get_default_headers() if not self.disable_default_headers else None
 
         # Create a client with a connection pool
-        return httpx.Client(
+        client: Final = httpx.Client(
             transport=self._create_sync_transport(),
             mounts=self._create_sync_proxy_mounts(verify=ssl_config, cert=cert),
             timeout=self.timeout if self.timeout is not None else _DEFAULT_TIMEOUT,
@@ -1413,6 +1450,9 @@ class HTTPHandler:
             follow_redirects=True,
             http2=http2_enabled(),
         )
+        if self.block_private_egress and private_egress_blocking_enabled():
+            guard_httpx_client(client)
+        return client
 
     @property
     def client(self) -> httpx.Client:
@@ -1744,15 +1784,21 @@ def get_async_httpx_client(
     if _cached_client:
         return _cached_client
 
+    # Clients for LLM providers carry provider calls; the special providers
+    # (logging/guardrail callbacks, caching, secret managers, MCP, SSO, ...)
+    # are LiteLLM's own integrations and are never egress-guarded.
+    block_private_egress: Final = not _is_special_httpx_provider(llm_provider)
     if params is not None:
         # Filter out params that are only used for cache key, not for AsyncHTTPHandler.__init__
         handler_params: Final = {k: v for k, v in params.items() if k != "disable_aiohttp_transport"}
         handler_params["shared_session"] = shared_session
+        handler_params.setdefault("block_private_egress", block_private_egress)
         _new_client = AsyncHTTPHandler(**handler_params)
     else:
         _new_client = AsyncHTTPHandler(
             timeout=_default_cached_client_timeout(),
             shared_session=shared_session,
+            block_private_egress=block_private_egress,
         )
 
     cache.set_cache(
@@ -1764,12 +1810,23 @@ def get_async_httpx_client(
     return _new_client
 
 
+def _is_special_httpx_provider(llm_provider: object) -> bool:
+    value: Final = llm_provider.value if isinstance(llm_provider, httpxSpecialProvider) else llm_provider
+    return value in _SPECIAL_HTTPX_PROVIDER_VALUES
+
+
+_SPECIAL_HTTPX_PROVIDER_VALUES: Final = frozenset(provider.value for provider in httpxSpecialProvider)
+
+
 def _get_httpx_client(params: dict | None = None) -> HTTPHandler:
     """
     Retrieves the HTTP client from the cache
     If not present, creates a new client
 
     Caches the new client and returns it.
+
+    The client is egress-guarded (see egress_guard) when the caller is
+    provider code, unless params carries an explicit block_private_egress.
     """
     _params_key_name = ""
     if params is not None:
@@ -1779,7 +1836,12 @@ def _get_httpx_client(params: dict | None = None) -> HTTPHandler:
             except Exception:
                 pass
 
-    _cache_key_name: Final = "httpx_client" + _params_key_name
+    block_private_egress: Final = (
+        bool(params["block_private_egress"])
+        if params is not None and "block_private_egress" in params
+        else caller_is_provider_code(1)
+    )
+    _cache_key_name: Final = "httpx_client" + _params_key_name + ("_provider_egress" if block_private_egress else "")
 
     # Lazily initialize the global in-memory client cache to avoid relying on
     # litellm globals being fully populated during import time.
@@ -1797,9 +1859,10 @@ def _get_httpx_client(params: dict | None = None) -> HTTPHandler:
     if params is not None:
         # Filter out params that are only used for cache key, not for HTTPHandler.__init__
         handler_params: Final = {k: v for k, v in params.items() if k != "disable_aiohttp_transport"}
+        handler_params["block_private_egress"] = block_private_egress
         _new_client = HTTPHandler(**handler_params)
     else:
-        _new_client = HTTPHandler(timeout=_default_cached_client_timeout())
+        _new_client = HTTPHandler(timeout=_default_cached_client_timeout(), block_private_egress=block_private_egress)
 
     cache.set_cache(
         key=_cache_key_name,

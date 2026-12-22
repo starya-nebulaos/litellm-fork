@@ -337,3 +337,33 @@ async def test_expired_unverified_credential_never_reaches_refresh(monkeypatch):
     store = LazyPerUserOAuthTokenStore(lambda _: server, redis_available=lambda: False)
     assert await store.fetch("alice", "srv") is None
     post.assert_not_awaited()
+
+
+# --- Backported from upstream fb1325c8b0 (tests/unit/proxy/_experimental/mcp_server/outbound_credentials/test_per_user_oauth_store.py) ---
+@pytest.mark.asyncio
+async def test_post_token_endpoint_blocks_ssrf_url_and_disables_redirects(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    import httpx
+
+    from litellm.llms.custom_httpx import http_handler
+    from litellm.proxy._experimental.mcp_server.outbound_credentials import per_user_oauth_store as module
+
+    # Adapted from upstream: our _post_token_endpoint returns the JSON body or
+    # None (a miss) instead of the typed AuthorizationCodeToken* results.
+
+    mock_client = AsyncMock()
+    monkeypatch.setattr(http_handler, "get_async_httpx_client", lambda **_: mock_client)
+
+    blocked = await module._post_token_endpoint("http://169.254.169.254/latest/meta-data/", {}, {})
+    assert blocked is None
+    mock_client.post.assert_not_called()
+
+    endpoint = "https://idp.example.com/oauth/token"
+    mock_client.post.return_value = httpx.Response(
+        200, json={"access_token": "fresh-tok"}, request=httpx.Request("POST", endpoint)
+    )
+
+    allowed = await module._post_token_endpoint(endpoint, {}, {})
+    assert allowed == {"access_token": "fresh-tok"}
+    assert mock_client.post.call_args.kwargs["follow_redirects"] is False

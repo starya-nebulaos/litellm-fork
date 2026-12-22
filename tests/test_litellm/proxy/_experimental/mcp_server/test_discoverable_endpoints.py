@@ -12611,3 +12611,84 @@ async def test_identity_bound_authorize_unrelated_bearer_uses_browser_session(
     proxy_server.prisma_client.db.litellm_mcpusercredentials.upsert.assert_not_called()
     proxy_server.prisma_client.db.litellm_usertable.create.assert_not_called()
     proxy_server.prisma_client.db.litellm_teamtable.create.assert_not_called()
+
+
+# --- Backported from upstream fb1325c8b0 (tests/unit/proxy/_experimental/mcp_server/test_discoverable_endpoints.py) ---
+@pytest.mark.asyncio
+async def test_exchange_token_with_server_blocks_ssrf_token_url_and_disables_redirects():
+    from fastapi import Request
+
+    from litellm.proxy._experimental.mcp_server import discoverable_endpoints
+
+    request = MagicMock(spec=Request)
+    request.base_url = "https://llm.example.com/"
+    request.headers = {}
+
+    ssrf_server = _create_oauth2_server()
+    ssrf_server.token_url = "http://169.254.169.254/latest/meta-data/"
+    mock_client = AsyncMock()
+    with patch.object(discoverable_endpoints, "get_async_httpx_client", return_value=mock_client):
+        with pytest.raises(HTTPException) as exc_info:
+            await discoverable_endpoints.exchange_token_with_server(
+                request=request,
+                mcp_server=ssrf_server,
+                grant_type="authorization_code",
+                code="test-code",
+                redirect_uri="https://client.example.com/callback",
+                client_id="cid",
+                client_secret="sec",
+                code_verifier=None,
+            )
+    assert exc_info.value.status_code == 400
+    mock_client.post.assert_not_called()
+
+    pub_server = _create_oauth2_server()
+    pub_server.token_url = "https://idp.example.com/oauth/token"
+    ok_resp = MagicMock()
+    ok_resp.status_code = 200
+    ok_resp.headers = {"content-type": "application/json"}
+    ok_resp.json.return_value = {"access_token": "tok-ok", "token_type": "Bearer", "expires_in": 300}
+    mock_client.post.return_value = ok_resp
+    with patch.object(discoverable_endpoints, "get_async_httpx_client", return_value=mock_client):
+        resp = await discoverable_endpoints.exchange_token_with_server(
+            request=request,
+            mcp_server=pub_server,
+            grant_type="authorization_code",
+            code="test-code",
+            redirect_uri="https://client.example.com/callback",
+            client_id="cid",
+            client_secret="sec",
+            code_verifier=None,
+        )
+    assert resp.status_code == 200
+    assert mock_client.post.call_args.kwargs["follow_redirects"] is False
+
+
+@pytest.mark.asyncio
+async def test_post_dcr_registration_blocks_ssrf_registration_url_and_disables_redirects():
+    from litellm.proxy._experimental.mcp_server import discoverable_endpoints
+
+    mock_client = AsyncMock()
+    with patch.object(discoverable_endpoints, "get_async_httpx_client", return_value=mock_client):
+        with pytest.raises(HTTPException) as exc_info:
+            await discoverable_endpoints._post_dcr_registration(
+                "http://169.254.169.254/latest/meta-data/",
+                {"client_name": "test"},
+                _bridge_server(),
+            )
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == "Blocked OAuth registration endpoint URL"
+    mock_client.post.assert_not_called()
+
+    ok_resp = MagicMock()
+    ok_resp.status_code = 201
+    ok_resp.json.return_value = {"client_id": "dcr-1"}
+    mock_client.post.return_value = ok_resp
+    with patch.object(discoverable_endpoints, "get_async_httpx_client", return_value=mock_client):
+        resp = await discoverable_endpoints._post_dcr_registration(
+            "https://idp.example.com/oauth/register",
+            {"client_name": "test"},
+            _bridge_server(),
+        )
+    assert resp.json()["client_id"] == "dcr-1"
+    assert mock_client.post.call_args.kwargs["follow_redirects"] is False

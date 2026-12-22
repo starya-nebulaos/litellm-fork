@@ -46,6 +46,8 @@ def initialize_guardrail(litellm_params: "LitellmParams", guardrail: "Guardrail"
     custom_code_guardrail: Final = CustomCodeGuardrail(
         guardrail_name=guardrail_name,
         custom_code=custom_code,
+        execution_timeout=litellm_params.timeout,
+        full_request_metadata=bool(getattr(litellm_params, "full_request_metadata", False)),
         event_hook=litellm_params.mode,
         default_on=litellm_params.default_on,
     )

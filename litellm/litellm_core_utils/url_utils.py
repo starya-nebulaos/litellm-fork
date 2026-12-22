@@ -86,6 +86,8 @@ _CLOUD_METADATA_EXCEPTIONS: Final = [
     ip_network("192.0.0.0/24"),
 ]
 
+_NAT64_WELL_KNOWN_PREFIX: Final = ip_network("64:ff9b::/96")  # RFC 6052
+
 _ALLOWED_SCHEMES: Final = ("http", "https")
 
 
@@ -141,9 +143,12 @@ def _is_blocked_ip(addr: str) -> bool:
         ip = ip_address(addr)
     except ValueError:
         return True  # fail-closed: unparseable addresses are blocked
-    if ip.version == 6 and hasattr(ip, "ipv4_mapped") and ip.ipv4_mapped:
-        ip = ip.ipv4_mapped
-    if not ip.is_global or ip.is_multicast:
+    if ip.version == 6:
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip in _NAT64_WELL_KNOWN_PREFIX:
+            ip = ip_address(ip.packed[-4:])
+    if not ip.is_global or ip.is_multicast or ip.is_reserved:
         return True
     return any(ip in net for net in _CLOUD_METADATA_EXCEPTIONS)
 
@@ -323,7 +328,8 @@ def validate_url(url: str) -> tuple[str, str]:
     # Resolve hostname and validate ALL addresses
     try:
         addrinfo: Final = socket.getaddrinfo(hostname, effective_port, proto=socket.IPPROTO_TCP)
-    except socket.gaierror as e:
+    except (socket.gaierror, UnicodeError) as e:
+        # UnicodeError: a label IDNA cannot encode (empty or over 63 chars)
         raise SSRFError(f"DNS resolution failed for '{hostname}': {e}")
 
     if not addrinfo:
@@ -362,6 +368,33 @@ def validate_url(url: str) -> tuple[str, str]:
     rewritten: Final = urlunparse((parsed.scheme, new_netloc, parsed.path, parsed.params, parsed.query, ""))
 
     return rewritten, host_header
+
+
+async def async_validate_outbound_url(url: str) -> None:
+    """Refuse ``url`` when it resolves to a private, loopback, link-local or metadata address.
+
+    Check only: the caller still connects by hostname, so it must also disable
+    redirects. Honors ``litellm.user_url_validation`` and ``user_url_allowed_hosts``.
+    """
+    if getattr(litellm, "user_url_validation", True) is False:
+        return
+    await asyncio.to_thread(validate_url, url)
+
+
+def url_origin(url: str) -> tuple[str, str, int] | None:
+    """``(scheme, host, port)`` of an http(s) URL, or None when it has none."""
+    try:
+        parsed: Final = urlparse(url)
+        port: Final = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme not in _ALLOWED_SCHEMES or not parsed.hostname:
+        return None
+    return (
+        parsed.scheme,
+        _normalize_host(parsed.hostname),
+        port if port is not None else _default_port_for_scheme(parsed.scheme),
+    )
 
 
 def assert_same_origin(candidate_url: str, expected_url: str) -> None:

@@ -28,6 +28,10 @@ if TYPE_CHECKING:
 import litellm
 from litellm.litellm_core_utils.token_counter import token_counter
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.custom_httpx.egress_guard import (
+    guard_httpx_client,
+    private_egress_blocking_enabled,
+)
 from litellm.llms.custom_httpx.http_handler import (
     _DEFAULT_TTL_FOR_HTTPX_CLIENTS,
     AsyncHTTPHandler,
@@ -315,19 +319,24 @@ class BaseOpenAILLM:
 
         # Get unified SSL configuration
         ssl_config: Final = get_ssl_configuration()
+        guard_egress: Final = private_egress_blocking_enabled()
         transport: Final = AsyncHTTPHandler._create_async_transport(
             ssl_context=(ssl_config if isinstance(ssl_config, ssl.SSLContext) else None),
             ssl_verify=ssl_config if isinstance(ssl_config, bool) else None,
             shared_session=shared_session,
+            block_private_egress=guard_egress,
         )
 
-        return httpx.AsyncClient(
+        client: Final = httpx.AsyncClient(
             verify=ssl_config,
             transport=transport,
             mounts=AsyncHTTPHandler._create_httpx_proxy_mounts(transport, verify=ssl_config, cert=None),
             follow_redirects=True,
             http2=http2_enabled(),
         )
+        if guard_egress:
+            guard_httpx_client(client)
+        return client
 
     @staticmethod
     def _get_sync_http_client() -> httpx.Client | None:
@@ -342,11 +351,14 @@ class BaseOpenAILLM:
         # Get unified SSL configuration
         ssl_config: Final = get_ssl_configuration()
 
-        return httpx.Client(
+        client: Final = httpx.Client(
             verify=ssl_config,
             follow_redirects=True,
             http2=http2_enabled(),
         )
+        if private_egress_blocking_enabled():
+            guard_httpx_client(client)
+        return client
 
 
 class OpenAICredentials(NamedTuple):

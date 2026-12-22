@@ -446,7 +446,8 @@ def _lazy_import_http_handlers(name: str) -> object:
         from litellm.llms.custom_httpx.http_handler import HTTPHandler
 
         sync_timeout: Final = _get_module_level_client_timeout(_globals)
-        sync_client: Final = HTTPHandler(timeout=sync_timeout)
+        # Like module_level_aclient, the module-level clients serve provider calls.
+        sync_client: Final = HTTPHandler(timeout=sync_timeout, block_private_egress=True)
 
         # Cache it
         _globals["module_level_client"] = sync_client

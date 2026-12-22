@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
 from litellm._logging import verbose_logger
 from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.litellm_core_utils.url_utils import SSRFError
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -75,6 +76,7 @@ from litellm.proxy._experimental.mcp_server.oauth_utils import (
     build_upstream_oauth2_token_request,
     get_request_base_url,
     resolve_upstream_resource,
+    validate_mcp_oauth_endpoint,
     validate_trusted_redirect_uri,
     well_known_root_suffix,
 )
@@ -1166,12 +1168,26 @@ async def exchange_token_with_server(
             refresh_ownership=refresh_ownership,
         )
 
+    try:
+        await validate_mcp_oauth_endpoint(token_url, resolved_server, "token")
+    except SSRFError as exc:
+        verbose_logger.warning(
+            "Blocked OAuth token endpoint URL for server %s: %s",
+            resolved_server.server_id,
+            exc,
+        )
+        raise HTTPException(
+            status_code=400,
+            detail="Blocked OAuth token endpoint URL",
+        ) from exc
+
     async_client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.Oauth2Check)
     try:
         response: Final = await async_client.post(
             token_url,
             headers={"Accept": "application/json", **token_request.headers},
             data=token_data,
+            follow_redirects=False,
         )
         response.raise_for_status()
     except httpx.HTTPStatusError as exc:
@@ -1639,10 +1655,23 @@ def client_supplied_redirect_uris(value: object) -> list[str] | None:
 async def _post_dcr_registration(
     registration_url: str,
     register_data: Mapping[str, object],
-    server_id: str,
+    server: MCPServer,
 ) -> httpx.Response:
     """POST an RFC 7591 registration to the upstream and return its response, relaying a classified
     upstream rejection instead of a generic 500 and failing loud on an absent response."""
+    try:
+        await validate_mcp_oauth_endpoint(registration_url, server, "registration")
+    except SSRFError as exc:
+        verbose_logger.warning(
+            "Blocked OAuth registration endpoint URL for server %s: %s",
+            server.server_id,
+            exc,
+        )
+        raise HTTPException(
+            status_code=400,
+            detail="Blocked OAuth registration endpoint URL",
+        ) from exc
+    server_id: Final = server.server_id
     headers: Final = {
         "Content-Type": "application/json",
         "Accept": "application/json",
@@ -1653,6 +1682,7 @@ async def _post_dcr_registration(
             registration_url,
             headers=headers,
             json=register_data,
+            follow_redirects=False,
         )
         response.raise_for_status()
     except httpx.HTTPStatusError as exc:
@@ -1713,7 +1743,7 @@ async def mint_ephemeral_dcr_client(request: Request, mcp_server: MCPServer) -> 
         response: Final = await _post_dcr_registration(
             registration_url=registration_url,
             register_data=register_data,
-            server_id=mcp_server.server_id,
+            server=mcp_server,
         )
         try:
             registration: Final = _DcrClientRegistration.model_validate_json(response.text)
@@ -1857,7 +1887,7 @@ async def register_client_with_server(
     response: Final = await _post_dcr_registration(
         registration_url=registration_url,
         register_data=register_data,
-        server_id=resolved_server.server_id,
+        server=resolved_server,
     )
 
     token_response = response.json()

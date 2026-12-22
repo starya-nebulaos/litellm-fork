@@ -7293,8 +7293,10 @@ class TestCliSsoAttributionMetadata:
         update_data = mock_prisma.db.litellm_usertable.update_many.call_args.kwargs[
             "data"
         ]
-        assert update_data["metadata"]["acme_employment_type"] == "contractor"
-        assert update_data["metadata"]["auth_provider"] == "generic"
+        # Json columns are written as JSON text (GHSA-w3rf-r5cc-8jcg).
+        written = json.loads(update_data["metadata"])
+        assert written["acme_employment_type"] == "contractor"
+        assert written["auth_provider"] == "generic"
 
     @pytest.mark.asyncio
     async def test_cli_poll_key_returns_attribution_metadata(self, monkeypatch):

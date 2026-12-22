@@ -72,9 +72,16 @@ async def _post_exchange_endpoint(
     # A 4xx is the IdP rejecting the subject (non-retryable -> 401 via SubjectTokenRejected); any
     # other failure is a miss (-> None -> upstream_unavailable -> 503), matching v1's fail-closed.
     headers: Final = {"Accept": "application/json", **client_auth_headers}
+    from litellm.litellm_core_utils.url_utils import (  # noqa: PLC0415
+        async_validate_outbound_url,
+    )
+
     try:
+        await async_validate_outbound_url(url)
         client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.MCP)  # pyright: ignore
-        response: Final = await client.post(url, headers=headers, data=form)  # pyright: ignore
+        response: Final = await client.post(  # pyright: ignore
+            url, headers=headers, data=form, follow_redirects=False
+        )
         response.raise_for_status()  # pyright: ignore
         parsed: Final[object] = response.json()  # pyright: ignore
     except httpx.HTTPStatusError as status_err:

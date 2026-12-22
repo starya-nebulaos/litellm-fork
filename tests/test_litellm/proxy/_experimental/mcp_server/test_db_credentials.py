@@ -1251,10 +1251,11 @@ async def _run_refresh(monkeypatch, server, response_body=None):
 
     captured: dict = {}
 
-    async def _post(url, headers=None, data=None):
+    async def _post(url, headers=None, data=None, follow_redirects=None):
         captured["url"] = url
         captured["headers"] = headers
         captured["data"] = data
+        captured["follow_redirects"] = follow_redirects
         return _RefreshResponse(response_body or {"access_token": "at-new", "expires_in": 3600})
 
     monkeypatch.setattr(db_mod, "get_async_httpx_client", lambda **_: SimpleNamespace(post=_post))
@@ -1360,6 +1361,7 @@ async def test_refresh_user_oauth_token_uses_client_secret_basic(monkeypatch):
     import litellm.proxy._experimental.mcp_server.db as db_mod
 
     server = MagicMock(oauth_identity_binding=None)
+    server.effective_token_url = None
     server.token_url = "https://idp.example.com/oauth2/token"
     server.server_id = "srv"
     server.client_id = "cid"
@@ -1399,6 +1401,7 @@ async def test_refresh_user_oauth_token_defaults_to_client_secret_post(monkeypat
     import litellm.proxy._experimental.mcp_server.db as db_mod
 
     server = MagicMock(oauth_identity_binding=None)
+    server.effective_token_url = None
     server.token_url = "https://idp.example.com/oauth2/token"
     server.server_id = "srv"
     server.client_id = "cid"
@@ -1751,3 +1754,24 @@ async def test_unverified_legacy_cache_cannot_bypass_enforcement(monkeypatch):
     await mcp_per_user_token_cache.set("alice", "srv", "bob", 60)
     assert await module.resolve_user_oauth_access_token("alice", server) is None
     assert await mcp_per_user_token_cache.get("alice", "srv") is None
+
+
+# --- Backported from upstream fb1325c8b0 (tests/unit/proxy/_experimental/mcp_server/test_db_credentials.py) ---
+@pytest.mark.asyncio
+async def test_refresh_user_oauth_token_blocks_ssrf_and_disables_redirects(monkeypatch):
+    import litellm.proxy._experimental.mcp_server.db as db_mod
+
+    mock_client = AsyncMock()
+    monkeypatch.setattr(db_mod, "get_async_httpx_client", lambda **_: mock_client)
+    ssrf_server = _refresh_server(token_url="http://169.254.169.254/latest/meta-data/")
+    result = await db_mod.refresh_user_oauth_token(
+        prisma_client=MagicMock(),
+        user_id="alice",
+        server=ssrf_server,
+        cred={"refresh_token": "rt-old"},
+    )
+    assert result is None
+    mock_client.post.assert_not_called()
+
+    _, captured = await _run_refresh(monkeypatch, _refresh_server())
+    assert captured["follow_redirects"] is False

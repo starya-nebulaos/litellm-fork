@@ -1,4 +1,3 @@
-
 import pytest
 
 import litellm
@@ -230,3 +229,41 @@ def test_guardrail_information_cost_skips_malformed_entry_keeps_siblings():
     ]
     assert guardrail_information_cost(entries) == pytest.approx(0.0003)
     assert guardrail_information_cost({"guardrail_cost": 0.5, "guardrail_cost_in_spend": "maybe"}) == 0.0
+
+
+# --- Fork: GHSA-9wxp-g93x-vmcv ---
+
+
+def test_only_entries_built_by_the_proxy_are_proxy_recorded() -> None:
+    from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import (
+        ProxyRecordedGuardrailInformation,
+        proxy_recorded,
+        proxy_recorded_entries,
+    )
+
+    real = proxy_recorded({"guardrail_name": "scan", "guardrail_cost": 0.5})
+    forged = {"guardrail_name": "client", "guardrail_cost": 1000.0}
+
+    assert isinstance(real, ProxyRecordedGuardrailInformation)
+    assert real == {"guardrail_name": "scan", "guardrail_cost": 0.5}
+    assert proxy_recorded_entries([forged, real]) == (real,)
+    assert proxy_recorded_entries(real) == (real,)
+    assert proxy_recorded_entries(forged) == ()
+    assert proxy_recorded_entries(None) == ()
+
+
+def test_custom_guardrail_marks_the_entry_it_records() -> None:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import ProxyRecordedGuardrailInformation
+
+    request_data: dict = {"metadata": {}}
+    CustomGuardrail(guardrail_name="scan").add_standard_logging_guardrail_information_to_request_data(
+        guardrail_json_response={},
+        request_data=request_data,
+        guardrail_status="success",
+        tracing_detail={"guardrail_cost": 0.25},
+    )
+
+    (entry,) = request_data["metadata"]["standard_logging_guardrail_information"]
+    assert isinstance(entry, ProxyRecordedGuardrailInformation)
+    assert entry["guardrail_cost"] == 0.25

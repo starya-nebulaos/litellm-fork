@@ -14,6 +14,7 @@ import litellm
 from litellm import Router, constants, provider_list
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
+    AUTHENTICATION_FAILURE_MARKER,
     BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY,
     EMPTY_MAPPING,
     INVALID_VIRTUAL_KEY_ERROR_MARKER,
@@ -36,6 +37,22 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
 )
 from litellm.types.router import CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS, Deployment
 from litellm.types.utils import CustomPricingLiteLLMParams
+
+
+def mark_authentication_failure(exception: BaseException) -> None:
+    """Stamp a refusal made before the caller's credential authenticated, so it leaves no spend log row.
+
+    Backport of upstream #54608 (GHSA-pr9m-xfj5-j534): the failure hook of such a
+    request only has the unauthenticated caller's raw body to log.
+    """
+    try:
+        setattr(exception, AUTHENTICATION_FAILURE_MARKER, True)
+    except (AttributeError, TypeError):  # an exception type with __slots__
+        pass
+
+
+def is_authentication_failure(exception: BaseException | None) -> bool:
+    return getattr(exception, AUTHENTICATION_FAILURE_MARKER, False) is True
 
 
 def is_invalid_virtual_key_error(exception: BaseException | None) -> bool:

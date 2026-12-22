@@ -1210,3 +1210,91 @@ class TestCoerceNumericFormFields:
             numeric_fields=self.numeric_fields,
         )
         assert result == {"n": 3, "temperature": None, "image": buffer}
+
+
+# --- Fork: GHSA-6g5v-v6mm-qqfv (upstream 871c1648fa) ---
+
+
+def _labelled_request(content_type: str, body: bytes):
+    from starlette.requests import Request as StarletteRequest
+
+    chunks = iter((body,))
+
+    async def receive():
+        return {"type": "http.request", "body": next(chunks, b""), "more_body": False}
+
+    return StarletteRequest(
+        scope={
+            "type": "http",
+            "method": "POST",
+            "path": "/chat/completions",
+            "headers": [(b"content-type", content_type.encode())],
+            "query_string": b"",
+        },
+        receive=receive,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content_type",
+    [
+        "Application/X-WWW-Form-Urlencoded; charset=utf-8",
+        "Multipart/Form-Data; boundary=x",
+        "APPLICATION/X-WWW-FORM-URLENCODED; a=b",
+    ],
+)
+async def test_sign_in_reads_a_mixed_case_form_label_body_the_way_handlers_do(content_type: str) -> None:
+    from litellm.proxy.common_utils.http_parsing_utils import _read_request_body, read_raw_json_body
+
+    body = b'{"model": "m", "api_base": "http://169.254.169.254"}'
+    request = _labelled_request(content_type, body)
+
+    parsed = await _read_request_body(request)
+
+    assert parsed == {"model": "m", "api_base": "http://169.254.169.254"}
+    assert await read_raw_json_body(request) == body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content_type, body, expected",
+    [
+        ("application/x-www-form-urlencoded", b"model=m&user=u", {"model": "m", "user": "u"}),
+        ("Application/X-WWW-Form-Urlencoded", b"model=m", {"model": "m"}),
+    ],
+)
+async def test_form_bodies_starlette_parses_are_still_read_as_forms(
+    content_type: str, body: bytes, expected: dict
+) -> None:
+    from litellm.proxy.common_utils.http_parsing_utils import _read_request_body
+
+    assert await _read_request_body(_labelled_request(content_type, body)) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-32"])
+async def test_sign_in_reads_utf16_and_utf32_json_like_starlette(encoding: str) -> None:
+    from litellm.proxy.common_utils.http_parsing_utils import _read_request_body
+
+    body = '{"model": "m", "api_base": "http://10.0.0.1"}'.encode(encoding)
+    request = _labelled_request("application/json", body)
+
+    assert await _read_request_body(request) == {"model": "m", "api_base": "http://10.0.0.1"}
+
+
+@pytest.mark.asyncio
+async def test_bomless_utf16_json_that_decodes_as_utf8_is_refused_not_read_as_empty() -> None:
+    """Valid UTF-8 (ASCII plus NULs) that is not JSON fails closed with a 400 instead of {}."""
+    from litellm.proxy.common_utils.http_parsing_utils import _read_request_body
+
+    body = '{"model": "m", "api_base": "http://10.0.0.1"}'.encode("utf-16-le")
+    with pytest.raises(ProxyException):
+        await _read_request_body(_labelled_request("application/json", body))
+
+
+@pytest.mark.asyncio
+async def test_non_utf8_body_that_is_not_json_still_reads_as_empty() -> None:
+    from litellm.proxy.common_utils.http_parsing_utils import _read_request_body
+
+    assert await _read_request_body(_labelled_request("application/octet-stream", b"\xff\xfe\x00garbage")) == {}
